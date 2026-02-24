@@ -1,9 +1,9 @@
 ---
 name: test-runner
 description: >-
-  Test execution for the SEO Agent platform with proper PYTHONPATH, moto
-  patterns, and coverage reporting. Use when running unit tests, integration
-  tests, or debugging test failures.
+  Test execution patterns for Ace Browser backend services including Go testing
+  for user-service/sync-service/telemetry, Python pytest for ai-gateway,
+  Flink integration tests, and load testing strategies.
 ---
 
 # Test Runner Skill
@@ -12,119 +12,171 @@ description: >-
 
 When users need to run tests, debug test failures, or check coverage:
 
-1. Always use `PYTHONPATH=src` prefix for all pytest commands
-2. Activate virtualenv: `source .venv/bin/activate`
-3. Never modify existing tests (project rule -- tests validate production behavior)
-4. Use `-x` flag to stop on first failure for faster feedback
+1. Use the appropriate test framework per language (Go `testing`, Python `pytest`)
+2. Follow TDD red-green-refactor cycle
+3. Mock external dependencies (LLM APIs, Redis, MySQL, Pub/Sub)
+4. Never modify existing tests unless explicitly instructed
 
-## Commands
+## Go Services (user-service, sync-service, telemetry-ingestion)
 
-### Unit Tests (951 tests, 88% coverage)
+### Unit Tests
 ```bash
-cd seo-agent
-source .venv/bin/activate
-PYTHONPATH=src pytest tests/unit/ -v
+cd <service-dir>
+go test ./... -v -race -count=1
 ```
 
-### Single Test File
+### Single Package
 ```bash
-PYTHONPATH=src pytest tests/unit/test_meta_analyzer.py -v
-```
-
-### Single Test
-```bash
-PYTHONPATH=src pytest tests/unit/test_meta_analyzer.py::test_optimal_title -v
+go test ./handler/ -v -run TestHandleCommit
 ```
 
 ### With Coverage
 ```bash
-PYTHONPATH=src pytest tests/unit/ --cov=seo_agent --cov-report=html
+go test ./... -coverprofile=coverage.out -covermode=atomic
+go tool cover -html=coverage.out -o coverage.html
 ```
 
-### Integration Tests (moto-based, no credentials needed)
+### Integration Tests (with testcontainers)
 ```bash
-PYTHONPATH=src pytest tests/integration/test_dashboard_integration.py \
-  tests/integration/test_wp_publisher_integration.py \
-  tests/integration/test_content_agent_integration.py \
-  tests/integration/test_storage_integration.py \
-  tests/integration/test_seo_validator_on_real_articles.py -v
+go test ./... -tags=integration -v -timeout=120s
 ```
 
-### Live WordPress Integration Tests
-```bash
-WP_TEST_URL=https://ec-exhibits.com WP_TEST_USER=Yehuda \
-  WP_TEST_APP_PASSWORD="..." \
-  PYTHONPATH=src pytest tests/integration/test_wordpress_publisher_live.py -v -m integration
+### Go Testing Patterns
+
+**Table-driven tests:**
+```go
+func TestConflictResolution(t *testing.T) {
+    tests := []struct {
+        name       string
+        entityType string
+        want       ConflictStrategy
+    }{
+        {"bookmark merge", "bookmark", StrategyMerge},
+        {"password prompt", "password", StrategyPromptUser},
+        {"history append", "history", StrategyAppendOnly},
+        {"tab lww", "tab", StrategyLastWriteWins},
+    }
+    for _, tt := range tests {
+        t.Run(tt.name, func(t *testing.T) {
+            got := entityStrategy[tt.entityType]
+            if got != tt.want {
+                t.Errorf("got %v, want %v", got, tt.want)
+            }
+        })
+    }
+}
 ```
 
-### Frontend E2E Tests
+**Redis mocking (miniredis):**
+```go
+import "github.com/alicebob/miniredis/v2"
+
+func TestDedup(t *testing.T) {
+    mr := miniredis.RunT(t)
+    rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+    checker := dedup.NewChecker(rdb)
+    // ... test dedup logic
+}
+```
+
+**MySQL mocking (sqlmock):**
+```go
+import "github.com/DATA-DOG/go-sqlmock"
+
+func TestSyncCommit(t *testing.T) {
+    db, mock, err := sqlmock.New()
+    require.NoError(t, err)
+    defer db.Close()
+
+    mock.ExpectBegin()
+    mock.ExpectQuery("SELECT COALESCE").WillReturnRows(
+        sqlmock.NewRows([]string{"version"}).AddRow(42),
+    )
+    // ... test commit handler
+}
+```
+
+## Python Service (ai-gateway)
+
+### Unit Tests
 ```bash
-cd seo-agent/frontend && npx playwright test
+cd ai-gateway
+source .venv/bin/activate
+pytest tests/unit/ -v
+```
+
+### Single Test
+```bash
+pytest tests/unit/test_anonymizer.py::test_email_detection -v
+```
+
+### With Coverage
+```bash
+pytest tests/unit/ --cov=src --cov-report=html
 ```
 
 ### Quick Failure Check
 ```bash
-cd seo-agent && PYTHONPATH=src pytest tests/unit/ -v --tb=short -x
+pytest tests/unit/ -v --tb=short -x
 ```
 
-## moto Testing Patterns
+### Python Testing Patterns
 
-### Use @mock_aws Decorator (Not Context Manager)
+**Async test functions:**
 ```python
-from moto import mock_aws
+import pytest
+from httpx import AsyncClient
 
-@mock_aws
-def test_dynamodb_operations():
-    # Create table inside mock context
-    dynamodb = boto3.resource("dynamodb", region_name="eu-north-1")
-    table = dynamodb.create_table(...)
-    # ... test code
+@pytest.mark.asyncio
+async def test_chat_endpoint():
+    async with AsyncClient(app=app, base_url="http://test") as client:
+        response = await client.post("/v1/chat/completions", json={...})
+        assert response.status_code == 200
 ```
 
-### Reload Modules That Create Resources at Import Time
+**Redis mocking (fakeredis):**
 ```python
-@mock_aws
-def test_handler():
-    # Module creates boto3 resources at import time
-    # Must reload INSIDE mock context
-    import importlib
-    import seo_agent.handlers.my_handler as handler_module
-    importlib.reload(handler_module)
-    # Now handler_module uses mocked AWS
+import fakeredis.aioredis
+
+@pytest.fixture
+def redis_client():
+    return fakeredis.aioredis.FakeRedis()
+
+async def test_token_budget(redis_client):
+    tracker = TokenBudgetTracker(redis_client)
+    allowed = await tracker.check_and_consume("user_1", UserTier.FREE)
+    assert allowed is True
 ```
 
-### Mock Class AFTER Reload
+**LLM provider mocking:**
 ```python
-@mock_aws
-def test_with_class_mock():
-    importlib.reload(handler_module)
-    with patch.object(handler_module, "ClassName") as mock_class:
-        # ... test code
+from unittest.mock import AsyncMock, patch
+
+@patch("ai_gateway.providers.anthropic.stream")
+async def test_streaming(mock_stream):
+    async def fake_stream(*args, **kwargs):
+        yield StreamChunk(type="content_delta", text="Hello")
+    mock_stream.return_value = fake_stream()
+    # ... test streaming logic
 ```
 
-### DynamoDB Schema Must Match CDK Stack
-Test table schemas must match `seo_agent_stack.py` definitions.
-Check: key schema, GSIs, attribute types.
+## Load Testing
+
+```bash
+# k6 for HTTP load testing
+k6 run --vus 100 --duration 60s tests/load/ai_chat.js
+
+# vegeta for raw throughput testing
+echo "POST https://api.acebrowser.com/v1/events/batch" | \
+    vegeta attack -rate=1000/s -duration=30s | vegeta report
+```
 
 ## Anti-Patterns to Avoid
 
 | Anti-Pattern | Why It's Wrong | Fix |
 |-------------|----------------|-----|
-| `put_item` for status transitions | Overwrites existing fields | Use `update_item` |
-| Patching service classes instead of HTTP | Tests mock behavior, not production logic | Use `@mock_aws` |
-| Module not reloaded in mock context | Tests hit real AWS | `importlib.reload()` inside `@mock_aws` |
-| Asserting mock calls, not DB state | Circular validation | Query DynamoDB to verify end state |
-| Test runtime <1ms | Shallow mocks | Ensure tests exercise real logic |
-
-## TDD Workflow
-
-Follow red-green-refactor:
-
-1. **Red**: Write failing test first
-2. **Green**: Write minimum code to pass
-3. **Refactor**: Clean up while tests stay green
-
-```bash
-# Run in watch mode during development
-PYTHONPATH=src pytest tests/unit/test_my_feature.py -v --tb=short -x
-```
+| Testing with real LLM APIs | Slow, expensive, flaky | Mock provider clients |
+| Shared test state | Tests depend on execution order | Use `t.Parallel()` / fresh fixtures |
+| Testing internal implementation | Brittle, breaks on refactor | Test public API behavior |
+| Skipping race detector | Misses concurrency bugs | Always use `-race` in Go |
+| Mocking Redis instead of using miniredis | Tests don't validate Redis commands | Use miniredis for realistic testing |

@@ -1,6 +1,6 @@
 # Agent Skills
 
-This directory contains specialized Agent Skills for SEO Agent platform development.
+This directory contains specialized Agent Skills for Ace Browser backend development.
 
 Unlike general context files, skills are shared, "on-demand" expertise that
 multiple AI agents (such as Claude Code, Gemini CLI, GitHub Copilot, etc.) can
@@ -24,12 +24,21 @@ permission to activate it.
 
 | Skill | Description |
 |-------|-------------|
-| [seo-docs](seo-docs/) | Search and reference project documentation, architecture, and API schemas |
-| [cdk-deployment](cdk-deployment/) | CDK synth/deploy validation, stack patterns, and troubleshooting |
-| [content-pipeline](content-pipeline/) | Content agent workflow: article creation, enhancement, optimization |
-| [wp-publisher](wp-publisher/) | WordPress publishing: Elementor, Rank Math, Playwright verification |
-| [firecrawl](firecrawl/) | Firecrawl API integration: scraping, browser sandbox, retry patterns |
-| [test-runner](test-runner/) | Test execution with proper PYTHONPATH, moto patterns, coverage |
+| [ace-docs](ace-docs/) | Architecture reference: system topology, service inventory, data flow, design rationale |
+| [ai-gateway](ai-gateway/) | AI service layer: SSE streaming, anonymization, model routing, caching, circuit breakers |
+| [sync-service](sync-service/) | User data & sync: MySQL schema, sync protocol, conflict resolution, zero-knowledge encryption |
+| [event-pipeline](event-pipeline/) | Event pipeline: Protobuf, telemetry ingestion, Flink, BigQuery, deduplication, AdTech data flow |
+| [gke-deployment](gke-deployment/) | Infrastructure: GKE Autopilot, HPA, K8s manifests, Redis cluster, Docker, observability, cost |
+| [test-runner](test-runner/) | Test execution: Go testing patterns, Python pytest, mocking strategies, load testing |
+
+## Architecture Context
+
+These skills are based on the [Ace Browser Backend Architecture](../../ace-ai-backend-architecture.md)
+design document, which covers:
+
+- **6 microservices**: ai-gateway (Python/FastAPI), user-service, sync-service, telemetry-ingestion (Go), stream-processor (Java/Flink), internal-api (Go)
+- **Scale target**: 1M DAU, 5M AI requests/day, 20B telemetry events/day
+- **Key technologies**: GCP (GKE, Cloud SQL, Memorystore, BigQuery, Pub/Sub), Anthropic/OpenAI/Google AI, Apache Flink, Aerospike
 
 ## Contributing
 
