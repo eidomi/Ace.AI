@@ -346,37 +346,64 @@ async def chat_completions(
 **Client-side SSE consumption** (in the Chromium extension / Nova UI):
 
 ```javascript
-// Browser-side: Nova UI connects to SSE stream
-const source = new EventSource('/v1/chat/completions', {
-  // POST via fetch + ReadableStream for browsers that don't support POST EventSource
-});
+// Browser-side: Nova UI connects to SSE stream via fetch + ReadableStream.
+// EventSource only supports GET — we need POST to send the message payload.
+// This pattern gives us SSE-style streaming over a POST request.
 
-source.addEventListener('start', (e) => {
-  const { request_id, model, cached } = JSON.parse(e.data);
-  ui.showModelBadge(model);
-});
+async function streamChat(messages) {
+  const response = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${getAccessToken()}`,
+    },
+    body: JSON.stringify({ messages, stream: true }),
+  });
 
-source.addEventListener('delta', (e) => {
-  const { content } = JSON.parse(e.data);
-  ui.appendToResponse(content);  // Incremental DOM update
-});
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
 
-source.addEventListener('usage', (e) => {
-  const { input_tokens, output_tokens } = JSON.parse(e.data);
-  ui.updateTokenCounter(input_tokens + output_tokens);
-});
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
 
-source.addEventListener('done', (e) => {
-  const { reason } = JSON.parse(e.data);
-  source.close();
-  ui.markComplete(reason);
-});
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop();  // Keep incomplete line in buffer
 
-source.addEventListener('error', (e) => {
-  const { error, message } = JSON.parse(e.data);
-  ui.showError(message);
-  source.close();
-});
+    let currentEvent = '';
+    for (const line of lines) {
+      if (line.startsWith('event: ')) {
+        currentEvent = line.slice(7);
+      } else if (line.startsWith('data: ') && currentEvent) {
+        const data = JSON.parse(line.slice(6));
+        handleSSEEvent(currentEvent, data);
+        currentEvent = '';
+      }
+    }
+  }
+}
+
+function handleSSEEvent(event, data) {
+  switch (event) {
+    case 'start':
+      ui.showModelBadge(data.model);
+      break;
+    case 'delta':
+      ui.appendToResponse(data.content);
+      break;
+    case 'usage':
+      ui.updateTokenCounter(data.input_tokens + data.output_tokens);
+      break;
+    case 'done':
+      ui.markComplete(data.reason);
+      break;
+    case 'error':
+      ui.showError(data.message);
+      break;
+  }
+}
 ```
 
 ### 2.2 Anonymization Proxy
@@ -999,12 +1026,17 @@ class CircuitBreaker:
         self.total_failures: int = 0
         self.total_short_circuits: int = 0
 
-    @property
-    def state(self) -> BreakerState:
-        if self._state == BreakerState.OPEN:
-            if time.monotonic() - self._opened_at >= self._cooldown_seconds:
-                self._state = BreakerState.HALF_OPEN
-        return self._state
+    async def get_state(self) -> BreakerState:
+        """Check current breaker state, transitioning OPEN → HALF_OPEN if cooldown elapsed.
+
+        Must be async to acquire the lock — prevents concurrent requests from
+        both seeing HALF_OPEN and sending duplicate probes.
+        """
+        async with self._lock:
+            if self._state == BreakerState.OPEN:
+                if time.monotonic() - self._opened_at >= self._cooldown_seconds:
+                    self._state = BreakerState.HALF_OPEN
+            return self._state
 
     async def record_success(self) -> None:
         async with self._lock:
@@ -1032,9 +1064,9 @@ class CircuitBreaker:
                 self._state = BreakerState.OPEN
                 self._opened_at = now
 
-    def is_request_allowed(self) -> bool:
+    async def is_request_allowed(self) -> bool:
         """Check if a request should be attempted."""
-        current = self.state
+        current = await self.get_state()
         if current == BreakerState.CLOSED:
             return True
         if current == BreakerState.HALF_OPEN:
@@ -1096,7 +1128,7 @@ class ProviderCaller:
         # Build the complete attempt chain: primary + fallbacks
         attempts: list[tuple[Provider, str]] = [(provider, model)]
 
-        if not self._primary.is_request_allowed():
+        if not await self._primary.is_request_allowed():
             # Primary is OPEN — skip directly to fallbacks
             attempts = []
 
@@ -1106,7 +1138,7 @@ class ProviderCaller:
         )
         for fb_model in fallbacks:
             fb_breaker = self._registry._breakers[fb_model.provider]
-            if fb_breaker.is_request_allowed():
+            if await fb_breaker.is_request_allowed():
                 attempts.append((fb_model.provider, fb_model.model_id))
 
         last_error: Exception | None = None
@@ -1717,11 +1749,12 @@ func (h *SyncHandler) HandleCommit(w http.ResponseWriter, r *http.Request) {
 
     // Optimistic concurrency: reject if client is behind
     if req.BaseVersion != currentVersion {
+        w.Header().Set("Content-Type", "application/json")
+        w.WriteHeader(http.StatusConflict) // 409 — must precede Write
         json.NewEncoder(w).Encode(CommitResponse{
             Accepted: false,
             Message:  fmt.Sprintf("conflict: expected version %d, got %d", currentVersion, req.BaseVersion),
         })
-        w.WriteHeader(http.StatusConflict) // 409
         return
     }
 
