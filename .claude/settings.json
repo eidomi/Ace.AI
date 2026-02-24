@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "allow": [
+      "Write",
+      "Edit",
+      "Read",
+      "Glob",
+      "Grep",
+      "Bash(git status)",
+      "Bash(git log)",
+      "Bash(git log:*)",
+      "Bash(git diff)",
+      "Bash(git diff:*)",
+      "Bash(git branch)",
+      "Bash(git branch:*)",
+      "Bash(cd Client/services && npm run build)",
+      "Bash(cd Client/services && npm run type-check)",
+      "Bash(cd Client/services && npm run dev)",
+      "Bash(cd Client/services && npm test -- *.fast.test.* --run)",
+      "Bash(npm run dev:*)",
+      "Bash(dotnet watch:*)",
+      "Bash(ls:*)",
+      "Bash(pwd)",
+      "Bash(which:*)",
+      "Bash(head -n:*)",
+      "Bash(wc -l:*)",
+      "Bash(file:*)",
+      "Bash(cat .gitignore)",
+      "Bash(echo:*)"
+    ],
+    "deny": [
+      "Bash(rm -rf /)",
+      "Bash(rm -rf:*)",
+      "Bash(aws s3 rm:*)",
+      "Bash(aws dynamodb delete-table:*)",
+      "Bash(aws rds delete-db-instance:*)",
+      "Bash(aws ec2 terminate-instances:*)",
+      "Bash(aws s3 delete-bucket:*)",
+      "Bash(kubectl delete:*)",
+      "Bash(dotnet publish:*)",
+      "Bash(sudo rm:*)",
+      "Bash(docker rm -f:*)",
+      "Bash(pkill -9:*)",
+      "Bash(cd Client/services && npm test)",
+      "Bash(cd Client/services && npm run test)",
+      "Bash(npm test)",
+      "Bash(npm run test)",
+      "Bash(aws s3 cp:*)",
+      "Bash(dotnet ef database drop:*)"
+    ],
+    "ask": [
+      "Bash(npm install)",
+      "Bash(dotnet build:*)",
+      "Bash(dotnet test:*)",
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git reset:*)",
+      "Bash(git rebase:*)",
+      "Bash(rm:*)",
+      "Bash(mv:*)",
+      "Bash(cp -r:*)",
+      "Bash(cd Client/services && npm test -- *.integration.test.* --run)",
+      "Bash(cd Client/services && npm run test -- *.integration.test.* --run)",
+      "Bash(dotnet ef database update:*)",
+      "Bash(dotnet ef migrations:*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo '🚀 [SESSION-START] Claude Code session starting...' && echo 'Working directory: '$(basename $(pwd)) && echo 'Git branch: '$(git branch --show-current 2>/dev/null || echo 'N/A') && echo 'Node version: '$(node --version 2>/dev/null || echo 'N/A') && echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo '👋 [SESSION-END] Claude Code session ending...' && echo 'Final status:' && git status --short 2>/dev/null | head -5 || echo 'No git repository' && echo '━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━' && echo 'Session completed at: '$(date '+%Y-%m-%d %H:%M:%S')",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "printf '📊 %s | 🔧 %d modified | ✅ %d staged | 🚀 %s' \"$(git branch --show-current 2>/dev/null || echo 'N/A')\" \"$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')\" \"$(git diff --cached --name-only 2>/dev/null | wc -l | tr -d ' ')\" \"$([ -f Client/services/package.json ] && echo 'Frontend Ready' || echo 'Backend')\"",
+    "padding": 1
+  },
+  "enabledPlugins": {
+    "pyright-lsp@claude-plugins-official": true,
+    "code-review@claude-plugins-official": true,
+    "code-simplifier@claude-plugins-official": true
+  },
+  "sandbox": {
+    "enabled": false,
+    "allowUnsandboxedCommands": true
+  },
+  "mcpServers": {
+    "sequential-thinking": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@anthropic/mcp-sequential-thinking"
+      ]
+    },
+    "context7": {
+      "command": "npx",
+      "args": [
+        "-y", 
+        "@upstash/context7-mcp", 
+        "--api-key", "ctx7sk-caa3f3f7-554e-46fa-aaba-b529dc71b8bf"
+      ]
+    },
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y", 
+        "@playwright/mcp"
+      ]
+    }
+  },
+  "security": {
+    "secrets": {
+      "patterns": [
+        ".*PASSWORD.*",
+        ".*TOKEN.*",
+        ".*SECRET.*",
+        ".*KEY.*",
+        ".*CREDENTIAL.*",
+        ".*API_KEY.*",
+        ".*PRIVATE.*"
+      ]
+    },
+    "dangerousPatterns": {
+      "block": [
+        "eval(",
+        ":(){:|:&};:",
+        "curl .* -X DELETE"
+      ],
+      "warn": [
+        "rm -rf /",
+        "innerHTML",
+        ".Result",
+        ".Wait()",
+        "select()",
+        "ToList()",
+        "force push",
+        "--force"
+      ]
+    }
+  },
+  "workflow": {
+    "autoCompact": {
+      "enabled": true,
+      "threshold": 0.5,
+      "preserveTodoList": true,
+      "summarizeOldContext": true
+    },
+    "spinnerTipsEnabled": true,
+    "verboseLogging": false,
+    "checkpointFrequency": 5,
+    "maxStepsPerTask": 15,
+    "preferAtomicChanges": true
+  }
+}
