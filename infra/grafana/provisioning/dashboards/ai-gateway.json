@@ -1,0 +1,95 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "title": "Request Rate (req/s)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "expr": "rate(http_requests_total{job=\"ai-gateway\"}[1m])",
+          "legendFormat": "{{method}} {{path}} {{status}}"
+        }
+      ]
+    },
+    {
+      "title": "Latency P95 (ms)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, rate(http_request_duration_seconds_bucket{job=\"ai-gateway\"}[5m])) * 1000",
+          "legendFormat": "{{path}}"
+        }
+      ]
+    },
+    {
+      "title": "Cache Hit Rate",
+      "type": "gauge",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "expr": "rate(cache_hits_total{job=\"ai-gateway\"}[5m]) / (rate(cache_hits_total{job=\"ai-gateway\"}[5m]) + rate(cache_misses_total{job=\"ai-gateway\"}[5m]))"
+        }
+      ]
+    },
+    {
+      "title": "Circuit Breaker State",
+      "type": "stat",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 8 },
+      "targets": [
+        {
+          "expr": "circuit_breaker_state{job=\"ai-gateway\"}",
+          "legendFormat": "{{provider}}"
+        }
+      ]
+    },
+    {
+      "title": "Token Budget Usage",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        {
+          "expr": "rate(token_budget_consumed_total{job=\"ai-gateway\"}[5m])",
+          "legendFormat": "{{tier}}"
+        }
+      ]
+    },
+    {
+      "title": "Active SSE Connections",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 16 },
+      "targets": [
+        {
+          "expr": "active_sse_connections{job=\"ai-gateway\"}"
+        }
+      ]
+    },
+    {
+      "title": "Telemetry Events Ingested",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [
+        {
+          "expr": "rate(events_ingested_total{job=\"telemetry-ingestion\"}[1m])",
+          "legendFormat": "accepted"
+        },
+        {
+          "expr": "rate(events_deduplicated_total{job=\"telemetry-ingestion\"}[1m])",
+          "legendFormat": "deduplicated"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["ace-browser"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "Ace Browser - AI Gateway",
+  "uid": "ace-ai-gateway"
+}

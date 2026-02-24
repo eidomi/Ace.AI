@@ -11,4 +11,27 @@
 agents/skills/*/data/indexes/
 
 # Session logs
-*.txt
+arpeely-interview-prep.md
+arpeely-interview-prep.txt
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Go
+*.exe
+*.test
+
+# Environment / Secrets
+.env
+*.pem
+
+# Docker volumes (local data)
+mysql_data/
+redis_data/
+postgres_data/
