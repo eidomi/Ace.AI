@@ -224,6 +224,10 @@ async def _stream_sse_events(
     collected_content: list[str] = []
     completion_reason = "complete"
 
+    # Stateful rehydrator handles partial placeholders split across chunks
+    # (e.g., "[EMA" + "IL_1]" arriving in separate SSE tokens)
+    rehydrator = anonymizer.create_rehydrator(pii_map)
+
     try:
         breaker = breaker_registry.get(classification.provider)
 
@@ -240,9 +244,10 @@ async def _stream_sse_events(
 
             if chunk.type == "content_delta":
                 # Rehydrate PII placeholders in real-time as tokens arrive
-                rehydrated_chunk = anonymizer.rehydrate(chunk.text, pii_map)
-                collected_content.append(rehydrated_chunk)
-                yield f"event: delta\ndata: {json.dumps({'content': rehydrated_chunk})}\n\n"
+                rehydrated_chunk = rehydrator.feed(chunk.text)
+                if rehydrated_chunk:  # May be empty if buffering a partial placeholder
+                    collected_content.append(rehydrated_chunk)
+                    yield f"event: delta\ndata: {json.dumps({'content': rehydrated_chunk})}\n\n"
 
             elif chunk.type == "usage":
                 total_input_tokens = chunk.input_tokens
@@ -251,6 +256,12 @@ async def _stream_sse_events(
     except Exception as exc:
         completion_reason = "error"
         yield f"event: error\ndata: {json.dumps({'error': type(exc).__name__, 'message': str(exc)[:200]})}\n\n"
+
+    # Flush any remaining buffered text from the rehydrator
+    remaining = rehydrator.flush()
+    if remaining:
+        collected_content.append(remaining)
+        yield f"event: delta\ndata: {json.dumps({'content': remaining})}\n\n"
 
     # Phase 6: Post-stream bookkeeping
     full_response = "".join(collected_content)
@@ -265,8 +276,9 @@ async def _stream_sse_events(
             content=anonymized_response,
         )
 
-    # Update token budget (best-effort — don't fail the request)
-    await budget.record_usage(
+    # Record token counts for analytics (best-effort — don't fail the request)
+    # Request counting was already handled atomically by check_and_consume()
+    await budget.record_token_usage(
         user_id=user.id,
         input_tokens=total_input_tokens,
         output_tokens=total_output_tokens,
@@ -310,8 +322,8 @@ async def chat_completions(
     The browser's EventSource connects here. Each event has a named type
     so the client can route to the appropriate handler without parsing content.
     """
-    # Pre-flight: check token budget
-    has_budget = await budget.check(user.id)
+    # Atomically check budget and consume one request unit
+    has_budget = await budget.check_and_consume(user.id, user.tier)
     if not has_budget:
         raise HTTPException(
             status_code=429,
@@ -554,11 +566,20 @@ class Anonymizer:
                 anonymized.append(msg)
         return anonymized, pii_map
 
-    def rehydrate(self, text: str, pii_map: PIIMap) -> str:
-        """Replace placeholders back with original PII values.
+    def create_rehydrator(self, pii_map: PIIMap) -> "StreamRehydrator":
+        """Create a stateful rehydrator for processing streamed chunks.
 
-        Runs on response stream chunks — must handle partial placeholders
-        at chunk boundaries gracefully (by leaving them for the next chunk).
+        Returns a StreamRehydrator that buffers partial placeholders across
+        chunk boundaries. Each call to rehydrator.feed(chunk) returns the
+        safe-to-emit text with placeholders replaced.
+        """
+        return StreamRehydrator(pii_map)
+
+    def rehydrate(self, text: str, pii_map: PIIMap) -> str:
+        """Replace placeholders back with original PII values (non-streaming).
+
+        For streaming use cases, use create_rehydrator() instead — it handles
+        partial placeholders split across chunk boundaries.
         """
         if pii_map.is_empty:
             return text
@@ -570,6 +591,55 @@ class Anonymizer:
             return original if original is not None else placeholder
 
         return re.sub(r"\[[A-Z_]+_\d+\]", _replace, text)
+
+
+class StreamRehydrator:
+    """Stateful rehydrator that handles partial placeholders across stream chunks.
+
+    Problem: LLM tokens arrive in arbitrary chunks. A placeholder like [EMAIL_1]
+    might be split as "[EMA" + "IL_1]" across two chunks. Naive regex replacement
+    on each chunk would miss the split placeholder entirely.
+
+    Solution: buffer any trailing text that looks like the start of a placeholder
+    (begins with '[' but no closing ']'). Prepend it to the next chunk for matching.
+    """
+
+    _PLACEHOLDER_RE = re.compile(r"\[[A-Z_]+_\d+\]")
+
+    def __init__(self, pii_map: PIIMap) -> None:
+        self._pii_map = pii_map
+        self._buffer = ""
+
+    def feed(self, chunk: str) -> str:
+        """Process a stream chunk. Returns text safe to emit to the client."""
+        if self._pii_map.is_empty:
+            return chunk
+
+        # Prepend any buffered partial placeholder from the previous chunk
+        text = self._buffer + chunk
+        self._buffer = ""
+
+        # Check if the text ends with a potential partial placeholder:
+        # any '[' without a matching ']' after it
+        last_bracket = text.rfind("[")
+        if last_bracket != -1 and "]" not in text[last_bracket:]:
+            # Buffer the potential partial placeholder for the next chunk
+            self._buffer = text[last_bracket:]
+            text = text[:last_bracket]
+
+        # Replace complete placeholders with original PII values
+        def _replace(match: re.Match[str]) -> str:
+            placeholder = match.group(0)
+            original = self._pii_map.get_original(placeholder)
+            return original if original is not None else placeholder
+
+        return self._PLACEHOLDER_RE.sub(_replace, text)
+
+    def flush(self) -> str:
+        """Flush any remaining buffered text (call at end of stream)."""
+        remaining = self._buffer
+        self._buffer = ""
+        return remaining
 
     def strip_rehydration(self, text: str, pii_map: PIIMap) -> str:
         """Ensure no PII remains in text intended for caching.
@@ -1207,12 +1277,29 @@ class TokenBudgetTracker:
     Uses Redis HASH per user:
       budget:{user_id} → {used: int, limit: int, reset_at: float}
 
-    All operations are atomic (HINCRBY, HGET) to prevent race conditions
-    under concurrent requests from the same user.
+    The check-and-increment is performed atomically via a Lua script
+    to prevent TOCTOU races under concurrent requests from the same user.
+    """
+
+    # Lua script: atomic check-and-increment.
+    # Returns 1 if allowed (and increments), 0 if budget exceeded, 2 if unlimited.
+    _CHECK_AND_INCREMENT_LUA = """
+    local key = KEYS[1]
+    local limit = tonumber(redis.call('HGET', key, 'limit') or '0')
+    if limit == -1 then
+        return 2
+    end
+    local used = tonumber(redis.call('HGET', key, 'used') or '0')
+    if used >= limit then
+        return 0
+    end
+    redis.call('HINCRBY', key, 'used', 1)
+    return 1
     """
 
     def __init__(self, redis_client: redis.Redis) -> None:
         self._redis = redis_client
+        self._check_script = self._redis.register_script(self._CHECK_AND_INCREMENT_LUA)
 
     def _key(self, user_id: str) -> str:
         return f"budget:{user_id}"
@@ -1236,36 +1323,34 @@ class TokenBudgetTracker:
             # TTL slightly beyond reset to auto-cleanup stale keys
             await self._redis.expire(key, _SECONDS_IN_DAY + 3600)
 
-    async def check(self, user_id: str, tier: UserTier = UserTier.FREE) -> bool:
-        """Check if user has remaining budget. Returns True if allowed."""
+    async def check_and_consume(self, user_id: str, tier: UserTier = UserTier.FREE) -> bool:
+        """Atomically check budget and consume one request unit.
+
+        Uses a Lua script to avoid the TOCTOU race between check() and
+        record_usage(). Returns True if the request was allowed (and the
+        counter was incremented), False if the budget is exhausted.
+        """
         await self._ensure_budget_exists(user_id, tier)
+        result = await self._check_script(keys=[self._key(user_id)])
+        return result != 0  # 1 = allowed, 2 = unlimited, 0 = exceeded
 
-        key = self._key(user_id)
-        values = await self._redis.hmget(key, "used", "limit")
-        used, limit = int(values[0] or 0), int(values[1] or 0)
-
-        if limit == -1:  # Unlimited (enterprise)
-            return True
-        return used < limit
-
-    async def record_usage(
+    async def record_token_usage(
         self,
         user_id: str,
         input_tokens: int = 0,
         output_tokens: int = 0,
     ) -> None:
-        """Increment usage counter after a successful request.
+        """Record token counts for analytics (best-effort, post-stream).
 
-        We count requests (not tokens) for simplicity. Token tracking
-        is stored separately for analytics but doesn't affect the budget gate.
+        Request counting is handled atomically by check_and_consume().
+        This method only tracks token totals for billing dashboards.
         """
         key = self._key(user_id)
-        # Atomic increment — safe under concurrent requests
-        await self._redis.hincrby(key, "used", 1)
-
-        # Also track token totals for analytics (best-effort)
-        await self._redis.hincrby(key, "total_input_tokens", input_tokens)
-        await self._redis.hincrby(key, "total_output_tokens", output_tokens)
+        # Pipeline for efficiency — both increments in a single RTT
+        async with self._redis.pipeline(transaction=False) as pipe:
+            pipe.hincrby(key, "total_input_tokens", input_tokens)
+            pipe.hincrby(key, "total_output_tokens", output_tokens)
+            await pipe.execute()
 
     async def get_reset_time(self, user_id: str) -> float:
         """Return epoch timestamp when budget resets."""
@@ -1321,7 +1406,7 @@ class BudgetMiddleware(BaseHTTPMiddleware):
         user = request.state.user  # Set by auth middleware upstream
         budget: TokenBudgetTracker = request.app.state.budget_tracker
 
-        if not await budget.check(user.id, user.tier):
+        if not await budget.check_and_consume(user.id, user.tier):
             raise HTTPException(
                 status_code=429,
                 detail={
@@ -1728,18 +1813,22 @@ func (h *SyncHandler) HandleCommit(w http.ResponseWriter, r *http.Request) {
         return
     }
 
-    // Transaction: version check + insert/update must be atomic
-    tx, err := h.db.BeginTx(r.Context(), &sql.TxOptions{Isolation: sql.LevelSerializable})
+    // READ COMMITTED is sufficient here — the optimistic concurrency check
+    // uses SELECT ... FOR UPDATE which takes a row-level lock, preventing
+    // concurrent commits from reading the same version. SERIALIZABLE would
+    // add gap locks and cause deadlocks under concurrent sync from multiple devices.
+    tx, err := h.db.BeginTx(r.Context(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
     if err != nil {
         http.Error(w, `{"error":"internal"}`, http.StatusInternalServerError)
         return
     }
     defer tx.Rollback()
 
-    // Check current version for this user
+    // Lock this user's version counter — SELECT FOR UPDATE prevents two concurrent
+    // commits from reading the same version (the second blocks until the first commits).
     var currentVersion uint64
     err = tx.QueryRowContext(r.Context(),
-        "SELECT COALESCE(MAX(version), 0) FROM sync_entities WHERE user_id = ?",
+        "SELECT COALESCE(MAX(version), 0) FROM sync_entities WHERE user_id = ? FOR UPDATE",
         userID,
     ).Scan(&currentVersion)
     if err != nil {
